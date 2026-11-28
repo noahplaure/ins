@@ -362,6 +362,12 @@
 - (void)videoViewDidPlayThroughToCompletion:(id)videoView;
 @end
 
+@interface IGSundialMediaGestureController : NSObject
+- (instancetype)initWithView:(id)view overlayController:(id)overlayController delegate:(id)delegate;
+- (void)setLongPressDuration:(double)duration;
+- (void)prepareForReuse;
+@end
+
 @interface IGSundialViewerPhotoCell : UIView
 @end
 

@@ -13,7 +13,8 @@
 // the overlay controls and outer viewer chrome while preserving prior state.
 
 static const void *kSPKReelsHoldStateAssocKey = &kSPKReelsHoldStateAssocKey;
-static const NSTimeInterval kSPKReelsHoldFadeDuration = 0.18;
+static const NSTimeInterval kSPKReelsHoldMinimumPressDuration = 0.14;
+static const NSTimeInterval kSPKReelsHoldFadeDuration = 0.12;
 
 static __weak UICollectionViewCell *sSPKReelsActiveHoldCell = nil;
 
@@ -107,49 +108,121 @@ static UIViewController *SPKReelsFeedViewControllerForCell(UIView *cell) {
     return nil;
 }
 
+static void SPKReelsApplyFastLongPressToGestureController(id gestureController) {
+    if (!gestureController)
+        return;
+
+    UIGestureRecognizer *recognizer = [SPKUtils getIvarForObj:gestureController name:"longPressRecognizer"];
+    if ([recognizer isKindOfClass:[UILongPressGestureRecognizer class]]) {
+        UILongPressGestureRecognizer *longPress = (UILongPressGestureRecognizer *)recognizer;
+        if (longPress.minimumPressDuration > kSPKReelsHoldMinimumPressDuration + 0.001)
+            longPress.minimumPressDuration = kSPKReelsHoldMinimumPressDuration;
+    }
+}
+
+static void SPKReelsApplyFastLongPressToCell(UICollectionViewCell *cell) {
+    if (!cell)
+        return;
+    id gestureController = [SPKUtils getIvarForObj:cell name:"_gestureController"]
+                               ?: [SPKUtils getIvarForObj:cell name:"$__lazy_storage_$_gestureController"];
+    SPKReelsApplyFastLongPressToGestureController(gestureController);
+}
+
 static void SPKReelsCollectVisibleChromeView(UIView *candidate, NSMapTable<UIView *, NSNumber *> *storage) {
-    if (![candidate isKindOfClass:[UIView class]] || candidate.hidden || candidate.alpha <= 0.001)
+    if (![candidate isKindOfClass:[UIView class]] || !candidate.window || candidate.hidden || candidate.alpha <= 0.001)
         return;
     if ([storage objectForKey:candidate])
         return;
     [storage setObject:@(candidate.alpha) forKey:candidate];
 }
 
-static NSMapTable<UIView *, NSNumber *> *SPKReelsCaptureVisibleChromeAlphas(UIView *cell) {
-    UIViewController *feedVC = SPKReelsFeedViewControllerForCell(cell);
-    if (!feedVC)
+static UIViewController *SPKReelsFindDescendantOfClass(UIViewController *root, Class targetClass) {
+    if (!root || !targetClass)
+        return nil;
+    if ([root isKindOfClass:targetClass])
+        return root;
+    for (UIViewController *child in root.childViewControllers) {
+        UIViewController *match = SPKReelsFindDescendantOfClass(child, targetClass);
+        if (match)
+            return match;
+    }
+    return nil;
+}
+
+static UIViewController *SPKReelsFindTabBarController(UIView *cell, UIViewController *feedVC, Class igTabBarVCClass) {
+    if (!igTabBarVCClass)
         return nil;
 
-    NSMapTable<UIView *, NSNumber *> *alphas = [NSMapTable weakToStrongObjectsMapTable];
-
-    if ([feedVC respondsToSelector:@selector(navigationBar)]) {
-        UIView *navBar = ((id (*)(id, SEL))objc_msgSend)(feedVC, @selector(navigationBar));
-        SPKReelsCollectVisibleChromeView(navBar, alphas);
-    }
-
-    id container = [SPKUtils getIvarForObj:feedVC name:"container"];
-    SEL containerHeaderSel = NSSelectorFromString(@"sundialFeedContainerHeaderView");
-    if (container && [container respondsToSelector:containerHeaderSel]) {
-        UIView *headerView = ((id (*)(id, SEL))objc_msgSend)(container, containerHeaderSel);
-        SPKReelsCollectVisibleChromeView(headerView, alphas);
-    }
-
-    UIView *bottomBar = [SPKUtils getIvarForObj:feedVC name:"bottomBar"];
-    SPKReelsCollectVisibleChromeView(bottomBar, alphas);
-
-    Class igTabBarVCClass = NSClassFromString(@"IGTabBarController");
     UIViewController *vc = feedVC;
-    UIView *tabBar = nil;
     while (vc) {
-        if (igTabBarVCClass && [vc isKindOfClass:igTabBarVCClass] && [vc respondsToSelector:@selector(tabBar)]) {
-            tabBar = ((id (*)(id, SEL))objc_msgSend)(vc, @selector(tabBar));
-            break;
-        }
+        if ([vc isKindOfClass:igTabBarVCClass])
+            return vc;
         vc = vc.parentViewController;
     }
-    if (!tabBar)
-        tabBar = feedVC.tabBarController.tabBar;
-    SPKReelsCollectVisibleChromeView(tabBar, alphas);
+
+    UIWindow *window = cell.window ?: [feedVC viewIfLoaded].window;
+    UIViewController *match = SPKReelsFindDescendantOfClass(window.rootViewController, igTabBarVCClass);
+    if (match)
+        return match;
+
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]])
+            continue;
+        for (UIWindow *sceneWindow in ((UIWindowScene *)scene).windows) {
+            match = SPKReelsFindDescendantOfClass(sceneWindow.rootViewController, igTabBarVCClass);
+            if (match)
+                return match;
+        }
+    }
+    return nil;
+}
+
+static NSMapTable<UIView *, NSNumber *> *SPKReelsCaptureVisibleChromeAlphas(UIView *cell) {
+    UIViewController *feedVC = SPKReelsFeedViewControllerForCell(cell);
+    NSMapTable<UIView *, NSNumber *> *alphas = [NSMapTable weakToStrongObjectsMapTable];
+
+    if (feedVC) {
+        if ([feedVC respondsToSelector:@selector(navigationBar)]) {
+            UIView *navBar = ((id (*)(id, SEL))objc_msgSend)(feedVC, @selector(navigationBar));
+            SPKReelsCollectVisibleChromeView(navBar, alphas);
+        }
+
+        id container = [SPKUtils getIvarForObj:feedVC name:"container"];
+        SEL containerHeaderSel = NSSelectorFromString(@"sundialFeedContainerHeaderView");
+        if (container && [container respondsToSelector:containerHeaderSel]) {
+            UIView *headerView = ((id (*)(id, SEL))objc_msgSend)(container, containerHeaderSel);
+            SPKReelsCollectVisibleChromeView(headerView, alphas);
+        }
+
+        UIView *bottomBar = [SPKUtils getIvarForObj:feedVC name:"bottomBar"];
+        SPKReelsCollectVisibleChromeView(bottomBar, alphas);
+
+        SPKReelsCollectVisibleChromeView(feedVC.tabBarController.tabBar, alphas);
+    }
+
+    Class igTabBarVCClass = NSClassFromString(@"IGTabBarController");
+    UIViewController *igTabBarVC = SPKReelsFindTabBarController(cell, feedVC, igTabBarVCClass);
+    if (igTabBarVC) {
+        if ([igTabBarVC respondsToSelector:@selector(tabBar)]) {
+            UIView *tabBar = ((id (*)(id, SEL))objc_msgSend)(igTabBarVC, @selector(tabBar));
+            SPKReelsCollectVisibleChromeView(tabBar, alphas);
+        }
+        UIView *legacyTabBar = [SPKUtils getIvarForObj:igTabBarVC name:"_tabBar"];
+        SPKReelsCollectVisibleChromeView(legacyTabBar, alphas);
+
+        id nativeCoordinator = [SPKUtils getIvarForObj:igTabBarVC name:"_nativeTabBarControllerCoordinator"];
+        SEL viewControllerSel = @selector(viewController);
+        id nativeVC = [nativeCoordinator respondsToSelector:viewControllerSel]
+                          ? ((id (*)(id, SEL))objc_msgSend)(nativeCoordinator, viewControllerSel)
+                          : nil;
+        if ([nativeVC respondsToSelector:@selector(tabBar)]) {
+            UIView *nativeTabBar = ((id (*)(id, SEL))objc_msgSend)(nativeVC, @selector(tabBar));
+            SPKReelsCollectVisibleChromeView(nativeTabBar, alphas);
+        }
+        if ([nativeVC isKindOfClass:[UITabBarController class]]) {
+            SPKReelsCollectVisibleChromeView(((UITabBarController *)nativeVC).tabBar, alphas);
+        }
+    }
 
     return alphas;
 }
@@ -255,9 +328,15 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
     SPKReelsEndHoldOnCell(cell, YES, YES);
 }
 
+- (void)didMoveToWindow {
+    %orig;
+    SPKReelsApplyFastLongPressToCell((UICollectionViewCell *)self);
+}
+
 - (void)prepareForReuse {
     SPKReelsEndHoldOnCell((UICollectionViewCell *)self, NO, NO);
     %orig;
+    SPKReelsApplyFastLongPressToCell((UICollectionViewCell *)self);
 }
 
 %end
@@ -275,6 +354,30 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
 %end
 
+%group SPKReelsHoldGestureDurationHooks
+
+%hook IGSundialMediaGestureController
+
+- (instancetype)initWithView:(id)view overlayController:(id)overlayController delegate:(id)delegate {
+    id instance = %orig;
+    SPKReelsApplyFastLongPressToGestureController(instance);
+    return instance;
+}
+
+- (void)setLongPressDuration:(double)duration {
+    %orig(MIN(duration, kSPKReelsHoldMinimumPressDuration));
+    SPKReelsApplyFastLongPressToGestureController(self);
+}
+
+- (void)prepareForReuse {
+    %orig;
+    SPKReelsApplyFastLongPressToGestureController(self);
+}
+
+%end
+
+%end
+
 extern "C" void SPKInstallReelsHoldToPauseHooks(void) {
     if (!NSClassFromString(@"IGSundialViewerVideoCell") || !NSClassFromString(@"IGSundialFeedViewController"))
         return;
@@ -282,5 +385,10 @@ extern "C" void SPKInstallReelsHoldToPauseHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         %init(SPKReelsHoldToPauseHooks);
+        Class gestureControllerClass = SPKResolveIGClass(@"IGSundialMediaGestureController.IGSundialMediaGestureController",
+                                                         @"IGSundialMediaGestureController");
+        if (gestureControllerClass) {
+            %init(SPKReelsHoldGestureDurationHooks, IGSundialMediaGestureController = gestureControllerClass);
+        }
     });
 }

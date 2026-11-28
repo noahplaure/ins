@@ -8,6 +8,7 @@
 #import "../../Shared/UI/SPKChrome.h"
 #import "../../Shared/i18n/SPKStrings.h"
 #import "../../Utils.h"
+#import "ReelsPlaybackControls.h"
 
 static NSString *const kSPKReelsMoreButtonIdentifier = @"more-options-button";
 static NSInteger const kSPKReelsSpeedBadgeTag = 926012;
@@ -678,4 +679,16 @@ extern "C" void SPKInstallReelsPlaybackControlsHooksIfEnabled(void) {
             %init(SPKReelsPlaybackCellSpeedHooks);
         }
     });
+}
+
+BOOL SPKReelsCellIsPlaying(UICollectionViewCell *cell) {
+    return SPKReelsPlaybackIsPlaying(cell);
+}
+
+void SPKReelsSetCellPlaying(UICollectionViewCell *cell, BOOL playing) {
+    if (!cell)
+        return;
+    SPKReelsPlaybackSendReason(cell,
+                               playing ? @"playWithReason:" : @"pauseWithReason:",
+                               playing ? sSPKReelsLastPlayReason : sSPKReelsLastPauseReason);
 }

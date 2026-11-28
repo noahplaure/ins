@@ -348,6 +348,17 @@
 - (void)playWithReason:(long long)reason;
 - (void)pauseWithReason:(long long)reason;
 - (void)gestureController:(id)controller didObserveSingleTap:(id)tap;
+- (void)gestureController:(id)controller didObserveLongPressBegin:(id)recognizer;
+- (void)gestureController:(id)controller didObserveLongPressChange:(id)recognizer;
+- (void)gestureController:(id)controller didObserveLongPressEnd:(id)recognizer;
+- (void)setControlOverlayAlpha:(double)alpha
+     shouldUpdateVideoControls:(BOOL)shouldUpdateVideoControls
+   shouldUpdateSubtitleOverlay:(BOOL)shouldUpdateSubtitleOverlay
+              shouldUpdateGlow:(BOOL)shouldUpdateGlow;
+- (void)setScrubberAlpha:(double)alpha;
+- (void)setProgressIndicatorAlpha:(double)alpha;
+- (id)overlayController;
+- (void)prepareForReuse;
 - (void)videoViewDidPlayThroughToCompletion:(id)videoView;
 @end
 
@@ -1035,6 +1046,7 @@
 @end
 
 @interface IGSundialFeedViewController : UIViewController
+- (UIView *)navigationBar;
 - (void)refreshControlDidEndFinishLoadingAnimation:(id)arg1;
 - (void)finishPullToRefreshLoading;
 @end

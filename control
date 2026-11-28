@@ -1,0 +1,7 @@
+Package: com.sparkle.sparkle
+Name: Sparkle for Instagram
+Version: 1.6.1
+Architecture: iphoneos-arm
+Description: Bring the spark back to Instagram!
+Section: Tweaks
+Depends: mobilesubstrate

@@ -8,12 +8,12 @@
 #import "ReelsPlaybackControls.h"
 
 // Always-on hold-to-pause with clean UI hiding on Reels, plus native/fallback 2x
-// speed when holding along the right edge.
+// speed when holding along the right edge and disabled Reels double-tap like.
 // Pressing anywhere outside the right-edge 2x zone uses Instagram's fast hold
 // threshold (`~0.13s`), rejects active scroll-view drags so swiping never pauses,
-// suppresses the long-press menu/scrub handlers, pauses playback only if currently
-// playing, and fades out the overlay controls, bottom tab bar, and outer viewer
-// chrome synchronously while preserving prior state.
+// suppresses the long-press menu/scrub/tap/double-tap handlers, pauses playback
+// only if currently playing, and fades out the overlay controls, bottom tab bar,
+// and outer viewer chrome synchronously while preserving prior state.
 
 static const void *kSPKReelsHoldStateAssocKey = &kSPKReelsHoldStateAssocKey;
 static const void *kSPKReelsMGCStateAssocKey = &kSPKReelsMGCStateAssocKey;
@@ -209,6 +209,10 @@ static void SPKReelsApplyFastLongPressToGestureController(id gestureController) 
         if (longPress.minimumPressDuration > kSPKReelsHoldMinimumPressDuration + 0.001)
             longPress.minimumPressDuration = kSPKReelsHoldMinimumPressDuration;
     }
+
+    UIGestureRecognizer *doubleTap = [SPKUtils getIvarForObj:gestureController name:"doubleTapRecognizer"];
+    if ([doubleTap isKindOfClass:[UIGestureRecognizer class]] && doubleTap.enabled)
+        doubleTap.enabled = NO;
 
     UIGestureRecognizer *singleTap = [SPKUtils getIvarForObj:gestureController name:"singleTapRecognizer"];
     SPKReelsApplyFastTapTimeoutToRecognizer(singleTap);
@@ -563,6 +567,10 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
     %orig(controller, recognizer);
 }
 
+- (void)gestureController:(id)controller didObserveDoubleTap:(id)recognizer {
+    // Double-tap-to-like on Reels is disabled; liking works only via the Like button.
+}
+
 - (void)gestureController:(id)controller didObserveLongPressBegin:(id)recognizer {
     SPKReelsApplyFastLongPressToGestureController(controller);
 
@@ -715,6 +723,10 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
     %orig(recognizer);
 }
 
+- (void)observeDoubleTap:(id)recognizer {
+    // Double-tap-to-like on Reels is disabled; liking works only via the Like button.
+}
+
 - (void)observeControlRegionTap:(id)recognizer {
     if (SPKReelsShouldSuppressTap(self, nil))
         return;
@@ -723,6 +735,9 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     SPKReelsApplyFastLongPressToGestureController(self);
+    UIGestureRecognizer *doubleTap = [SPKUtils getIvarForObj:self name:"doubleTapRecognizer"];
+    if (doubleTap && gestureRecognizer == doubleTap)
+        return NO;
     if (touch && touch.phase == UITouchPhaseBegan) {
         SPKReelsMGCState *mgcState = SPKReelsMGCStateForController(self, YES);
         if (mgcState && fabs(touch.timestamp - mgcState.lastTouchBeganTimestamp) > 0.0005) {
@@ -736,6 +751,9 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     SPKReelsApplyFastLongPressToGestureController(self);
+    UIGestureRecognizer *doubleTap = [SPKUtils getIvarForObj:self name:"doubleTapRecognizer"];
+    if (doubleTap && gestureRecognizer == doubleTap)
+        return NO;
     UIGestureRecognizer *longPress = [SPKUtils getIvarForObj:self name:"longPressRecognizer"];
     if (longPress && gestureRecognizer == longPress &&
         SPKReelsScrollViewIsActivelyScrolling(gestureRecognizer.view)) {
@@ -770,6 +788,28 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
 %end
 
+%group SPKReelsPhotoDoubleTapHooks
+
+%hook IGSundialViewerPhotoCell
+
+- (void)gestureController:(id)controller didObserveDoubleTap:(id)recognizer {
+}
+
+%end
+
+%end
+
+%group SPKReelsCarouselDoubleTapHooks
+
+%hook IGSundialViewerCarouselCell
+
+- (void)gestureController:(id)controller didObserveDoubleTap:(id)recognizer {
+}
+
+%end
+
+%end
+
 extern "C" void SPKInstallReelsHoldToPauseHooks(void) {
     if (!NSClassFromString(@"IGSundialViewerVideoCell") || !NSClassFromString(@"IGSundialFeedViewController"))
         return;
@@ -784,6 +824,15 @@ extern "C" void SPKInstallReelsHoldToPauseHooks(void) {
         Class timeoutTapClass = NSClassFromString(@"IGTimeoutTapGestureRecognizer");
         if (timeoutTapClass) {
             %init(SPKReelsTimeoutTapHooks, IGTimeoutTapGestureRecognizer = timeoutTapClass);
+        }
+        Class photoCellClass = SPKResolveIGClass(@"IGSundialViewerPhotoCell.IGSundialViewerPhotoCellSwift",
+                                                 @"IGSundialViewerPhotoCell");
+        if (photoCellClass) {
+            %init(SPKReelsPhotoDoubleTapHooks, IGSundialViewerPhotoCell = photoCellClass);
+        }
+        Class carouselCellClass = NSClassFromString(@"IGSundialViewerCarouselCell");
+        if (carouselCellClass) {
+            %init(SPKReelsCarouselDoubleTapHooks, IGSundialViewerCarouselCell = carouselCellClass);
         }
     });
 }

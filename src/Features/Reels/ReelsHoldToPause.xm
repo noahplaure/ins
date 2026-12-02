@@ -1,4 +1,5 @@
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -15,7 +16,9 @@
 // chrome synchronously while preserving prior state.
 
 static const void *kSPKReelsHoldStateAssocKey = &kSPKReelsHoldStateAssocKey;
+static const void *kSPKReelsMGCStateAssocKey = &kSPKReelsMGCStateAssocKey;
 static const NSTimeInterval kSPKReelsHoldMinimumPressDuration = 0.13;
+static const NSTimeInterval kSPKReelsHoldMaxTapTimeout = 0.14;
 static const NSTimeInterval kSPKReelsHoldFadeDuration = 0.12;
 static const float kSPKReelsFastForwardSpeed = 2.0f;
 
@@ -27,6 +30,7 @@ static __weak UICollectionViewCell *sSPKReelsActiveHoldCell = nil;
 @property (nonatomic, assign) BOOL nativeFastReels;
 @property (nonatomic, assign) BOOL customFastReels;
 @property (nonatomic, assign) float previousPlaybackSpeed;
+@property (nonatomic, assign) CFTimeInterval lastLongPressEndWallTime;
 @property (nonatomic, assign) CGFloat previousOverlayAlpha;
 @property (nonatomic, assign) BOOL hasSavedScrubberAlpha;
 @property (nonatomic, assign) CGFloat previousScrubberAlpha;
@@ -34,6 +38,17 @@ static __weak UICollectionViewCell *sSPKReelsActiveHoldCell = nil;
 @end
 
 @implementation SPKReelsHoldState
+@end
+
+@interface SPKReelsMGCState : NSObject
+@property (nonatomic, assign) BOOL holdTriggeredInCurrentTouch;
+@property (nonatomic, assign) NSTimeInterval lastTouchBeganTimestamp;
+@property (nonatomic, assign) NSTimeInterval suppressedTouchTimestamp;
+@property (nonatomic, assign) CFTimeInterval lastLongPressEndWallTime;
+@property (nonatomic, assign) CFTimeInterval lastNewTouchWallTime;
+@end
+
+@implementation SPKReelsMGCState
 @end
 
 static SPKReelsHoldState *SPKReelsHoldStateForCell(UICollectionViewCell *cell, BOOL createIfMissing) {
@@ -124,8 +139,29 @@ static Class SPKReelsGestureControllerClass(void) {
     return gestureControllerClass;
 }
 
+static SPKReelsMGCState *SPKReelsMGCStateForController(id controller, BOOL createIfMissing) {
+    if (!controller)
+        return nil;
+    SPKReelsMGCState *state = objc_getAssociatedObject(controller, kSPKReelsMGCStateAssocKey);
+    if (!state && createIfMissing) {
+        state = [[SPKReelsMGCState alloc] init];
+        objc_setAssociatedObject(controller, kSPKReelsMGCStateAssocKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return state;
+}
+
 static BOOL SPKReelsIsGestureControllerLongPress(UILongPressGestureRecognizer *recognizer) {
     if (!recognizer)
+        return NO;
+    Class gestureControllerClass = SPKReelsGestureControllerClass();
+    if (gestureControllerClass && [recognizer.delegate isKindOfClass:gestureControllerClass])
+        return YES;
+    Class videoCellClass = NSClassFromString(@"IGSundialViewerVideoCell");
+    return videoCellClass && [recognizer.view isKindOfClass:videoCellClass];
+}
+
+static BOOL SPKReelsIsGestureControllerSingleTap(UITapGestureRecognizer *recognizer) {
+    if (!recognizer || recognizer.numberOfTapsRequired > 1)
         return NO;
     Class gestureControllerClass = SPKReelsGestureControllerClass();
     if (gestureControllerClass && [recognizer.delegate isKindOfClass:gestureControllerClass])
@@ -151,6 +187,18 @@ static BOOL SPKReelsScrollViewIsActivelyScrolling(UIView *view) {
     return NO;
 }
 
+static void SPKReelsApplyFastTapTimeoutToRecognizer(UIGestureRecognizer *recognizer) {
+    if (!recognizer)
+        return;
+    SEL tapTimeoutSel = NSSelectorFromString(@"tapTimeout");
+    SEL setTapTimeoutSel = NSSelectorFromString(@"setTapTimeout:");
+    if (![recognizer respondsToSelector:tapTimeoutSel] || ![recognizer respondsToSelector:setTapTimeoutSel])
+        return;
+    double current = ((double (*)(id, SEL))objc_msgSend)(recognizer, tapTimeoutSel);
+    if (current > kSPKReelsHoldMaxTapTimeout + 0.001)
+        ((void (*)(id, SEL, double))objc_msgSend)(recognizer, setTapTimeoutSel, kSPKReelsHoldMaxTapTimeout);
+}
+
 static void SPKReelsApplyFastLongPressToGestureController(id gestureController) {
     if (!gestureController)
         return;
@@ -161,6 +209,82 @@ static void SPKReelsApplyFastLongPressToGestureController(id gestureController) 
         if (longPress.minimumPressDuration > kSPKReelsHoldMinimumPressDuration + 0.001)
             longPress.minimumPressDuration = kSPKReelsHoldMinimumPressDuration;
     }
+
+    UIGestureRecognizer *singleTap = [SPKUtils getIvarForObj:gestureController name:"singleTapRecognizer"];
+    SPKReelsApplyFastTapTimeoutToRecognizer(singleTap);
+
+    UIGestureRecognizer *controlTap = [SPKUtils getIvarForObj:gestureController name:"controlRegionTapRecognizer"];
+    SPKReelsApplyFastTapTimeoutToRecognizer(controlTap);
+}
+
+static void SPKReelsCancelTapRecognizer(UIGestureRecognizer *recognizer) {
+    if (!recognizer || !recognizer.enabled)
+        return;
+    UIGestureRecognizerState st = recognizer.state;
+    if (st == UIGestureRecognizerStatePossible ||
+        st == UIGestureRecognizerStateBegan ||
+        st == UIGestureRecognizerStateChanged) {
+        recognizer.enabled = NO;
+        recognizer.enabled = YES;
+    }
+}
+
+static void SPKReelsCancelTapRecognizersForController(id gestureController) {
+    if (!gestureController)
+        return;
+    UIGestureRecognizer *singleTap = [SPKUtils getIvarForObj:gestureController name:"singleTapRecognizer"];
+    UIGestureRecognizer *controlTap = [SPKUtils getIvarForObj:gestureController name:"controlRegionTapRecognizer"];
+    SPKReelsCancelTapRecognizer(singleTap);
+    SPKReelsCancelTapRecognizer(controlTap);
+}
+
+static void SPKReelsMarkLongPressBeganOnController(id gestureController) {
+    SPKReelsMGCState *mgcState = SPKReelsMGCStateForController(gestureController, YES);
+    if (mgcState) {
+        mgcState.holdTriggeredInCurrentTouch = YES;
+        mgcState.suppressedTouchTimestamp = mgcState.lastTouchBeganTimestamp;
+    }
+    SPKReelsCancelTapRecognizersForController(gestureController);
+}
+
+static void SPKReelsMarkLongPressEndedOnController(id gestureController) {
+    SPKReelsMGCState *mgcState = SPKReelsMGCStateForController(gestureController, YES);
+    if (mgcState && mgcState.holdTriggeredInCurrentTouch) {
+        mgcState.lastLongPressEndWallTime = CACurrentMediaTime();
+        SPKReelsCancelTapRecognizersForController(gestureController);
+    }
+}
+
+static BOOL SPKReelsShouldSuppressTap(id gestureController, UICollectionViewCell *cell) {
+    if (cell) {
+        SPKReelsHoldState *cellState = SPKReelsHoldStateForCell(cell, NO);
+        if (cellState.active || cellState.nativeFastReels || cellState.customFastReels)
+            return YES;
+        if (!gestureController && cellState.lastLongPressEndWallTime > 0.0 &&
+            (CACurrentMediaTime() - cellState.lastLongPressEndWallTime) < 0.25) {
+            return YES;
+        }
+    }
+
+    SPKReelsMGCState *mgcState = SPKReelsMGCStateForController(gestureController, NO);
+    if (!mgcState)
+        return NO;
+
+    if (mgcState.holdTriggeredInCurrentTouch)
+        return YES;
+
+    if (mgcState.suppressedTouchTimestamp > 0.0 &&
+        fabs(mgcState.lastTouchBeganTimestamp - mgcState.suppressedTouchTimestamp) < 0.0005) {
+        return YES;
+    }
+
+    if (mgcState.lastLongPressEndWallTime > 0.0 &&
+        mgcState.lastNewTouchWallTime <= mgcState.lastLongPressEndWallTime &&
+        (CACurrentMediaTime() - mgcState.lastLongPressEndWallTime) < 0.45) {
+        return YES;
+    }
+
+    return NO;
 }
 
 static void SPKReelsApplyFastLongPressToCell(UICollectionViewCell *cell) {
@@ -406,6 +530,7 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
     state.nativeFastReels = NO;
     if (state.customFastReels) {
         state.customFastReels = NO;
+        state.lastLongPressEndWallTime = CACurrentMediaTime();
         float restoreSpeed = state.previousPlaybackSpeed > 0.1f ? state.previousPlaybackSpeed : 1.0f;
         SPKReelsApplyCellPlaybackSpeed(cell, restoreSpeed);
     }
@@ -414,6 +539,7 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
         return;
 
     state.active = NO;
+    state.lastLongPressEndWallTime = CACurrentMediaTime();
     BOOL shouldResume = allowResume && state.pausedByHold;
     state.pausedByHold = NO;
     if (sSPKReelsActiveHoldCell == cell)
@@ -431,6 +557,12 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
 %hook IGSundialViewerVideoCell
 
+- (void)gestureController:(id)controller didObserveSingleTap:(id)recognizer {
+    if (SPKReelsShouldSuppressTap(controller, (UICollectionViewCell *)self))
+        return;
+    %orig(controller, recognizer);
+}
+
 - (void)gestureController:(id)controller didObserveLongPressBegin:(id)recognizer {
     SPKReelsApplyFastLongPressToGestureController(controller);
 
@@ -441,6 +573,8 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
     if (SPKReelsScrollViewIsActivelyScrolling(cell))
         return;
+
+    SPKReelsMarkLongPressBeganOnController(controller);
 
     BOOL nativeEligible = NO;
     if (SPKReelsIsRightEdgeFastReels(cell, recognizer, &nativeEligible)) {
@@ -474,10 +608,13 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 }
 
 - (void)gestureController:(id)controller didObserveLongPressEnd:(id)recognizer {
+    SPKReelsMarkLongPressEndedOnController(controller);
+
     UICollectionViewCell *cell = (UICollectionViewCell *)self;
     SPKReelsHoldState *state = SPKReelsHoldStateForCell(cell, NO);
     if (state.nativeFastReels) {
         state.nativeFastReels = NO;
+        state.lastLongPressEndWallTime = CACurrentMediaTime();
         %orig(controller, recognizer);
         return;
     }
@@ -550,13 +687,50 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
     SPKReelsApplyFastLongPressToGestureController(self);
 }
 
+- (void)setSingleTapTimeout:(double)timeout {
+    %orig(MIN(timeout, kSPKReelsHoldMaxTapTimeout));
+    SPKReelsApplyFastLongPressToGestureController(self);
+}
+
 - (void)prepareForReuse {
     %orig;
     SPKReelsApplyFastLongPressToGestureController(self);
 }
 
+- (void)observeLongPress:(UIGestureRecognizer *)recognizer {
+    UIGestureRecognizerState st = recognizer.state;
+    if (st == UIGestureRecognizerStateBegan) {
+        SPKReelsMarkLongPressBeganOnController(self);
+    } else if (st == UIGestureRecognizerStateEnded ||
+               st == UIGestureRecognizerStateCancelled ||
+               st == UIGestureRecognizerStateFailed) {
+        SPKReelsMarkLongPressEndedOnController(self);
+    }
+    %orig(recognizer);
+}
+
+- (void)observeSingleTap:(id)recognizer {
+    if (SPKReelsShouldSuppressTap(self, nil))
+        return;
+    %orig(recognizer);
+}
+
+- (void)observeControlRegionTap:(id)recognizer {
+    if (SPKReelsShouldSuppressTap(self, nil))
+        return;
+    %orig(recognizer);
+}
+
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     SPKReelsApplyFastLongPressToGestureController(self);
+    if (touch && touch.phase == UITouchPhaseBegan) {
+        SPKReelsMGCState *mgcState = SPKReelsMGCStateForController(self, YES);
+        if (mgcState && fabs(touch.timestamp - mgcState.lastTouchBeganTimestamp) > 0.0005) {
+            mgcState.lastTouchBeganTimestamp = touch.timestamp;
+            mgcState.holdTriggeredInCurrentTouch = NO;
+            mgcState.lastNewTouchWallTime = CACurrentMediaTime();
+        }
+    }
     return %orig(gestureRecognizer, touch);
 }
 
@@ -567,7 +741,29 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
         SPKReelsScrollViewIsActivelyScrolling(gestureRecognizer.view)) {
         return NO;
     }
+    UIGestureRecognizer *singleTap = [SPKUtils getIvarForObj:self name:"singleTapRecognizer"];
+    UIGestureRecognizer *controlTap = [SPKUtils getIvarForObj:self name:"controlRegionTapRecognizer"];
+    if ((gestureRecognizer == singleTap || gestureRecognizer == controlTap) &&
+        SPKReelsShouldSuppressTap(self, nil)) {
+        return NO;
+    }
     return %orig(gestureRecognizer);
+}
+
+%end
+
+%end
+
+%group SPKReelsTimeoutTapHooks
+
+%hook IGTimeoutTapGestureRecognizer
+
+- (void)setTapTimeout:(double)tapTimeout {
+    if (tapTimeout > kSPKReelsHoldMaxTapTimeout + 0.001 &&
+        SPKReelsIsGestureControllerSingleTap((UITapGestureRecognizer *)self)) {
+        tapTimeout = kSPKReelsHoldMaxTapTimeout;
+    }
+    %orig(tapTimeout);
 }
 
 %end
@@ -584,6 +780,10 @@ extern "C" void SPKInstallReelsHoldToPauseHooks(void) {
         Class gestureControllerClass = SPKReelsGestureControllerClass();
         if (gestureControllerClass) {
             %init(SPKReelsHoldGestureDurationHooks, IGSundialMediaGestureController = gestureControllerClass);
+        }
+        Class timeoutTapClass = NSClassFromString(@"IGTimeoutTapGestureRecognizer");
+        if (timeoutTapClass) {
+            %init(SPKReelsTimeoutTapHooks, IGTimeoutTapGestureRecognizer = timeoutTapClass);
         }
     });
 }

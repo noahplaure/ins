@@ -210,10 +210,6 @@ static void SPKReelsApplyFastLongPressToGestureController(id gestureController) 
             longPress.minimumPressDuration = kSPKReelsHoldMinimumPressDuration;
     }
 
-    UIGestureRecognizer *doubleTap = [SPKUtils getIvarForObj:gestureController name:"doubleTapRecognizer"];
-    if ([doubleTap isKindOfClass:[UIGestureRecognizer class]] && doubleTap.enabled)
-        doubleTap.enabled = NO;
-
     UIGestureRecognizer *singleTap = [SPKUtils getIvarForObj:gestureController name:"singleTapRecognizer"];
     SPKReelsApplyFastTapTimeoutToRecognizer(singleTap);
 
@@ -735,9 +731,6 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     SPKReelsApplyFastLongPressToGestureController(self);
-    UIGestureRecognizer *doubleTap = [SPKUtils getIvarForObj:self name:"doubleTapRecognizer"];
-    if (doubleTap && gestureRecognizer == doubleTap)
-        return NO;
     if (touch && touch.phase == UITouchPhaseBegan) {
         SPKReelsMGCState *mgcState = SPKReelsMGCStateForController(self, YES);
         if (mgcState && fabs(touch.timestamp - mgcState.lastTouchBeganTimestamp) > 0.0005) {
@@ -751,9 +744,6 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     SPKReelsApplyFastLongPressToGestureController(self);
-    UIGestureRecognizer *doubleTap = [SPKUtils getIvarForObj:self name:"doubleTapRecognizer"];
-    if (doubleTap && gestureRecognizer == doubleTap)
-        return NO;
     UIGestureRecognizer *longPress = [SPKUtils getIvarForObj:self name:"longPressRecognizer"];
     if (longPress && gestureRecognizer == longPress &&
         SPKReelsScrollViewIsActivelyScrolling(gestureRecognizer.view)) {

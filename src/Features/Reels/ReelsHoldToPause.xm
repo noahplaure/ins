@@ -6,21 +6,27 @@
 #import "../../Utils.h"
 #import "ReelsPlaybackControls.h"
 
-// Always-on hold-to-pause with clean UI hiding on Reels.
-// Holding on the video cell suppresses Instagram's long-press menu / 2x / scrub
-// handlers (`gestureController:didObserveLongPressBegin:` et al.), pauses playback
-// only if currently playing via `ReelsPlaybackControls` helpers, and fades out
-// the overlay controls and outer viewer chrome while preserving prior state.
+// Always-on hold-to-pause with clean UI hiding on Reels, plus native/fallback 2x
+// speed when holding along the right edge.
+// Pressing anywhere outside the right-edge 2x zone uses Instagram's fast hold
+// threshold (`~0.13s`), rejects active scroll-view drags so swiping never pauses,
+// suppresses the long-press menu/scrub handlers, pauses playback only if currently
+// playing, and fades out the overlay controls, bottom tab bar, and outer viewer
+// chrome synchronously while preserving prior state.
 
 static const void *kSPKReelsHoldStateAssocKey = &kSPKReelsHoldStateAssocKey;
-static const NSTimeInterval kSPKReelsHoldMinimumPressDuration = 0.14;
+static const NSTimeInterval kSPKReelsHoldMinimumPressDuration = 0.13;
 static const NSTimeInterval kSPKReelsHoldFadeDuration = 0.12;
+static const float kSPKReelsFastForwardSpeed = 2.0f;
 
 static __weak UICollectionViewCell *sSPKReelsActiveHoldCell = nil;
 
 @interface SPKReelsHoldState : NSObject
 @property (nonatomic, assign) BOOL active;
 @property (nonatomic, assign) BOOL pausedByHold;
+@property (nonatomic, assign) BOOL nativeFastReels;
+@property (nonatomic, assign) BOOL customFastReels;
+@property (nonatomic, assign) float previousPlaybackSpeed;
 @property (nonatomic, assign) CGFloat previousOverlayAlpha;
 @property (nonatomic, assign) BOOL hasSavedScrubberAlpha;
 @property (nonatomic, assign) CGFloat previousScrubberAlpha;
@@ -108,6 +114,43 @@ static UIViewController *SPKReelsFeedViewControllerForCell(UIView *cell) {
     return nil;
 }
 
+static Class SPKReelsGestureControllerClass(void) {
+    static Class gestureControllerClass = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        gestureControllerClass = SPKResolveIGClass(@"IGSundialMediaGestureController.IGSundialMediaGestureController",
+                                                   @"IGSundialMediaGestureController");
+    });
+    return gestureControllerClass;
+}
+
+static BOOL SPKReelsIsGestureControllerLongPress(UILongPressGestureRecognizer *recognizer) {
+    if (!recognizer)
+        return NO;
+    Class gestureControllerClass = SPKReelsGestureControllerClass();
+    if (gestureControllerClass && [recognizer.delegate isKindOfClass:gestureControllerClass])
+        return YES;
+    Class videoCellClass = NSClassFromString(@"IGSundialViewerVideoCell");
+    return videoCellClass && [recognizer.view isKindOfClass:videoCellClass];
+}
+
+static BOOL SPKReelsScrollViewIsActivelyScrolling(UIView *view) {
+    UIView *current = view.superview;
+    for (NSInteger depth = 0; current && depth < 14 && ![current isKindOfClass:[UIWindow class]]; depth++) {
+        if ([current isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *scrollView = (UIScrollView *)current;
+            UIGestureRecognizerState panState = scrollView.panGestureRecognizer.state;
+            if (scrollView.isDragging || scrollView.isDecelerating ||
+                panState == UIGestureRecognizerStateBegan ||
+                panState == UIGestureRecognizerStateChanged) {
+                return YES;
+            }
+        }
+        current = current.superview;
+    }
+    return NO;
+}
+
 static void SPKReelsApplyFastLongPressToGestureController(id gestureController) {
     if (!gestureController)
         return;
@@ -126,6 +169,67 @@ static void SPKReelsApplyFastLongPressToCell(UICollectionViewCell *cell) {
     id gestureController = [SPKUtils getIvarForObj:cell name:"_gestureController"]
                                ?: [SPKUtils getIvarForObj:cell name:"$__lazy_storage_$_gestureController"];
     SPKReelsApplyFastLongPressToGestureController(gestureController);
+}
+
+static float SPKReelsReadCellPlaybackSpeed(UICollectionViewCell *cell) {
+    SEL speedSel = @selector(playbackSpeed);
+    if (!cell || ![cell respondsToSelector:speedSel])
+        return 1.0f;
+    @try {
+        id reported = ((id (*)(id, SEL))objc_msgSend)(cell, speedSel);
+        if ([reported respondsToSelector:@selector(floatValue)]) {
+            float value = [reported floatValue];
+            return value > 0.1f ? value : 1.0f;
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    return 1.0f;
+}
+
+static void SPKReelsApplyCellPlaybackSpeed(UICollectionViewCell *cell, float speed) {
+    SEL setSpeedSel = @selector(setPlaybackSpeed:);
+    if (!cell || ![cell respondsToSelector:setSpeedSel])
+        return;
+    @try {
+        ((void (*)(id, SEL, float))objc_msgSend)(cell, setSpeedSel, speed);
+    } @catch (__unused NSException *exception) {
+    }
+}
+
+static BOOL SPKReelsIsRightEdgeFastReels(UICollectionViewCell *cell, id recognizer, BOOL *outNativeEligible) {
+    if (outNativeEligible)
+        *outNativeEligible = NO;
+    if (!cell || ![recognizer isKindOfClass:[UIGestureRecognizer class]])
+        return NO;
+
+    CGFloat width = CGRectGetWidth(cell.bounds);
+    if (width <= 1.0)
+        return NO;
+
+    CGFloat touchX = [(UIGestureRecognizer *)recognizer locationInView:cell].x;
+    if (touchX <= width * 0.5)
+        return NO;
+
+    SEL fastReelsSel = @selector(isLongPressGestureForFastReels:cell:);
+    id delegate = [cell respondsToSelector:@selector(delegate)]
+                      ? ((id (*)(id, SEL))objc_msgSend)(cell, @selector(delegate))
+                      : nil;
+    if (delegate && [delegate respondsToSelector:fastReelsSel]) {
+        BOOL eligible = NO;
+        @try {
+            eligible = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(delegate, fastReelsSel, recognizer, cell);
+        } @catch (__unused NSException *exception) {
+            eligible = NO;
+        }
+        if (eligible) {
+            if (outNativeEligible)
+                *outNativeEligible = YES;
+            return YES;
+        }
+    }
+
+    CGFloat edgeWidth = MAX(width * 0.16, 56.0);
+    return touchX >= (width - edgeWidth);
 }
 
 static void SPKReelsCollectVisibleChromeView(UIView *candidate, NSMapTable<UIView *, NSNumber *> *storage) {
@@ -261,7 +365,17 @@ static void SPKReelsApplyHoldUI(UICollectionViewCell *cell, SPKReelsHoldState *s
     }
 }
 
+@interface NSObject (SPKReelsHoldToPauseSelectors)
+- (nullable id)delegate;
+- (nullable id)playbackSpeed;
+- (void)setPlaybackSpeed:(float)speed;
+- (BOOL)isLongPressGestureForFastReels:(nullable id)recognizer cell:(nullable id)cell;
+@end
+
 static void SPKReelsBeginHoldOnCell(UICollectionViewCell *cell) {
+    if (SPKReelsScrollViewIsActivelyScrolling(cell))
+        return;
+
     SPKReelsHoldState *state = SPKReelsHoldStateForCell(cell, YES);
     if (!state || state.active)
         return;
@@ -286,7 +400,17 @@ static void SPKReelsBeginHoldOnCell(UICollectionViewCell *cell) {
 
 static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOOL allowResume) {
     SPKReelsHoldState *state = SPKReelsHoldStateForCell(cell, NO);
-    if (!state || !state.active)
+    if (!state)
+        return;
+
+    state.nativeFastReels = NO;
+    if (state.customFastReels) {
+        state.customFastReels = NO;
+        float restoreSpeed = state.previousPlaybackSpeed > 0.1f ? state.previousPlaybackSpeed : 1.0f;
+        SPKReelsApplyCellPlaybackSpeed(cell, restoreSpeed);
+    }
+
+    if (!state.active)
         return;
 
     state.active = NO;
@@ -308,12 +432,43 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 %hook IGSundialViewerVideoCell
 
 - (void)gestureController:(id)controller didObserveLongPressBegin:(id)recognizer {
-    SPKReelsBeginHoldOnCell((UICollectionViewCell *)self);
+    SPKReelsApplyFastLongPressToGestureController(controller);
+
+    UICollectionViewCell *cell = (UICollectionViewCell *)self;
+    SPKReelsHoldState *existing = SPKReelsHoldStateForCell(cell, NO);
+    if (existing.active || existing.nativeFastReels || existing.customFastReels)
+        return;
+
+    if (SPKReelsScrollViewIsActivelyScrolling(cell))
+        return;
+
+    BOOL nativeEligible = NO;
+    if (SPKReelsIsRightEdgeFastReels(cell, recognizer, &nativeEligible)) {
+        if (nativeEligible) {
+            SPKReelsHoldState *state = SPKReelsHoldStateForCell(cell, YES);
+            state.nativeFastReels = YES;
+            %orig(controller, recognizer);
+            return;
+        }
+        if (SPKReelsCellIsPlaying(cell) && [cell respondsToSelector:@selector(setPlaybackSpeed:)]) {
+            SPKReelsHoldState *state = SPKReelsHoldStateForCell(cell, YES);
+            state.previousPlaybackSpeed = SPKReelsReadCellPlaybackSpeed(cell);
+            state.customFastReels = YES;
+            SPKReelsApplyCellPlaybackSpeed(cell, kSPKReelsFastForwardSpeed);
+            return;
+        }
+    }
+
+    SPKReelsBeginHoldOnCell(cell);
 }
 
 - (void)gestureController:(id)controller didObserveLongPressChange:(id)recognizer {
     SPKReelsHoldState *state = SPKReelsHoldStateForCell((UICollectionViewCell *)self, NO);
-    if (state.active)
+    if (state.nativeFastReels) {
+        %orig(controller, recognizer);
+        return;
+    }
+    if (state.active || state.customFastReels)
         return;
     %orig(controller, recognizer);
 }
@@ -321,11 +476,25 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 - (void)gestureController:(id)controller didObserveLongPressEnd:(id)recognizer {
     UICollectionViewCell *cell = (UICollectionViewCell *)self;
     SPKReelsHoldState *state = SPKReelsHoldStateForCell(cell, NO);
+    if (state.nativeFastReels) {
+        state.nativeFastReels = NO;
+        %orig(controller, recognizer);
+        return;
+    }
+    if (state.customFastReels) {
+        SPKReelsEndHoldOnCell(cell, NO, NO);
+        return;
+    }
     if (!state.active) {
         %orig(controller, recognizer);
         return;
     }
     SPKReelsEndHoldOnCell(cell, YES, YES);
+}
+
+- (BOOL)gestureControllerShouldAllowInteraction:(id)controller {
+    SPKReelsApplyFastLongPressToGestureController(controller);
+    return %orig(controller);
 }
 
 - (void)didMoveToWindow {
@@ -352,6 +521,18 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
 
 %end
 
+%hook UILongPressGestureRecognizer
+
+- (void)setMinimumPressDuration:(NSTimeInterval)minimumPressDuration {
+    if (minimumPressDuration > kSPKReelsHoldMinimumPressDuration + 0.001 &&
+        SPKReelsIsGestureControllerLongPress(self)) {
+        minimumPressDuration = kSPKReelsHoldMinimumPressDuration;
+    }
+    %orig(minimumPressDuration);
+}
+
+%end
+
 %end
 
 %group SPKReelsHoldGestureDurationHooks
@@ -374,6 +555,21 @@ static void SPKReelsEndHoldOnCell(UICollectionViewCell *cell, BOOL animated, BOO
     SPKReelsApplyFastLongPressToGestureController(self);
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    SPKReelsApplyFastLongPressToGestureController(self);
+    return %orig(gestureRecognizer, touch);
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    SPKReelsApplyFastLongPressToGestureController(self);
+    UIGestureRecognizer *longPress = [SPKUtils getIvarForObj:self name:"longPressRecognizer"];
+    if (longPress && gestureRecognizer == longPress &&
+        SPKReelsScrollViewIsActivelyScrolling(gestureRecognizer.view)) {
+        return NO;
+    }
+    return %orig(gestureRecognizer);
+}
+
 %end
 
 %end
@@ -385,8 +581,7 @@ extern "C" void SPKInstallReelsHoldToPauseHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         %init(SPKReelsHoldToPauseHooks);
-        Class gestureControllerClass = SPKResolveIGClass(@"IGSundialMediaGestureController.IGSundialMediaGestureController",
-                                                         @"IGSundialMediaGestureController");
+        Class gestureControllerClass = SPKReelsGestureControllerClass();
         if (gestureControllerClass) {
             %init(SPKReelsHoldGestureDurationHooks, IGSundialMediaGestureController = gestureControllerClass);
         }
